@@ -1,0 +1,76 @@
+name: CI and release
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install certguard-watch==0.3.0
+      - run: python -m unittest discover -s tests -v
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Generate disposable certificates
+        run: |
+          mkdir -p fixtures
+          for days in 90 15 1; do
+            openssl req -x509 -newkey rsa:2048 -nodes -days "$days" -subj '/CN=synthetic.invalid' \
+              -keyout "${RUNNER_TEMP}/fixture-$days.key" -out "fixtures/cert-$days.pem" >/dev/null 2>&1
+          done
+      - name: Healthy certificate
+        id: healthy
+        uses: ./
+        with:
+          certificate-file: fixtures/cert-90.pem
+      - name: Warning-only certificate
+        id: warn
+        uses: ./
+        with:
+          certificate-file: fixtures/cert-15.pem
+      - name: Critical certificate
+        id: critical
+        continue-on-error: true
+        uses: ./
+        with:
+          certificate-file: fixtures/cert-1.pem
+      - name: Missing certificate fails closed
+        id: missing
+        continue-on-error: true
+        uses: ./
+        with:
+          certificate-file: fixtures/missing.pem
+      - name: Verify outcomes
+        env:
+          HEALTHY: ${{ steps.healthy.outputs.status }}
+          WARN: ${{ steps.warn.outputs.status }}
+          CRITICAL: ${{ steps.critical.outcome }}
+          MISSING: ${{ steps.missing.outcome }}
+        run: |
+          test "$HEALTHY" = ok
+          test "$WARN" = warning
+          test "$CRITICAL" = failure
+          test "$MISSING" = failure
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [unit, action]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Publish tested v0.1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view v0.1.0 >/dev/null 2>&1; then
+            gh release create v0.1.0 --target "$GITHUB_SHA" --title "CertGuard Action v0.1.0" \
+              --notes "Initial composite action: TLS and local certificate checks, configurable failure policy, aggregate outputs, and verified CertGuard v0.3.0 wheel. Synthetic fixtures tested on Ubuntu."
+          fi

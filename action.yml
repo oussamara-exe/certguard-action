@@ -1,0 +1,99 @@
+name: 'CertGuard Certificate Check'
+description: 'Check TLS certificates and certificate inventories before they expire.'
+author: 'Oussama Amara'
+branding:
+  icon: 'shield'
+  color: 'blue'
+inputs:
+  host:
+    description: 'Authorized TLS hostname or IP address (choose exactly one target input).'
+    required: false
+    default: ''
+  certificate-file:
+    description: 'Local PEM, DER, PKCS#12 or JKS inventory path in the caller workspace.'
+    required: false
+    default: ''
+  config-path:
+    description: 'Trusted CertGuard TOML scan configuration for multiple targets.'
+    required: false
+    default: ''
+  port:
+    description: 'TLS endpoint port.'
+    default: '443'
+  ca-file:
+    description: 'Optional CA certificate path for trusted private TLS endpoints.'
+    default: ''
+  inventory-format:
+    description: 'Certificate file format: auto, pem, der, pkcs12, or jks.'
+    default: 'auto'
+  warning-days:
+    description: 'Warning threshold (ignored for config-path).'
+    default: '30'
+  critical-days:
+    description: 'Critical threshold (ignored for config-path).'
+    default: '7'
+  timeout:
+    description: 'Per-check timeout in seconds (ignored for config-path).'
+    default: '5'
+  fail-on:
+    description: 'Failure threshold: critical (default) or warning. Errors always fail.'
+    default: 'critical'
+outputs:
+  status:
+    description: 'Overall status: ok, warning, critical, or error.'
+    value: ${{ steps.check.outputs.status }}
+  exit-code:
+    description: 'Original CertGuard severity code (0-3).'
+    value: ${{ steps.check.outputs.exit-code }}
+  target-count:
+    description: 'Number of completed target checks.'
+    value: ${{ steps.check.outputs.target-count }}
+  minimum-days:
+    description: 'Smallest reported certificate validity in days; blank if unavailable.'
+    value: ${{ steps.check.outputs.minimum-days }}
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      with:
+        python-version: '3.12'
+    - name: Verify package and check certificates
+      id: check
+      shell: bash
+      env:
+        CG_ACTION_PATH: ${{ github.action_path }}
+        CG_HOST: ${{ inputs.host }}
+        CG_CERTIFICATE_FILE: ${{ inputs.certificate-file }}
+        CG_CONFIG_PATH: ${{ inputs.config-path }}
+        CG_PORT: ${{ inputs.port }}
+        CG_CA_FILE: ${{ inputs.ca-file }}
+        CG_INVENTORY_FORMAT: ${{ inputs.inventory-format }}
+        CG_WARNING_DAYS: ${{ inputs.warning-days }}
+        CG_CRITICAL_DAYS: ${{ inputs.critical-days }}
+        CG_TIMEOUT: ${{ inputs.timeout }}
+        CG_FAIL_ON: ${{ inputs.fail-on }}
+      run: |
+        set -euo pipefail
+        work="$(mktemp -d "${RUNNER_TEMP}/certguard-action.XXXXXX")"
+        trap 'rm -rf "$work"' EXIT
+        python -m venv "$work/venv"
+        "$work/venv/bin/python" -m pip --isolated download --no-deps --only-binary=:all: \
+          --index-url https://pypi.org/simple certguard-watch==0.3.0 -d "$work"
+        (
+          cd "$work"
+          echo 'a2de4514247bcbd7cc5f46f0bb4ff4100789b4cd6f5e8c6034d1e6c916e64c55  certguard_watch-0.3.0-py3-none-any.whl' | sha256sum -c -
+        )
+        "$work/venv/bin/python" -m pip --isolated install --only-binary=:all: \
+          --index-url https://pypi.org/simple "$work/certguard_watch-0.3.0-py3-none-any.whl"
+        "$work/venv/bin/python" -I "$CG_ACTION_PATH/check.py"
+    - name: Apply failure policy
+      if: always()
+      shell: bash
+      env:
+        CG_GATE: ${{ steps.check.outputs.gate }}
+      run: |
+        if [ "$CG_GATE" != "pass" ]; then
+          echo '::error::CertGuard failed the configured certificate policy or could not complete the check.'
+          exit 1
+        fi
